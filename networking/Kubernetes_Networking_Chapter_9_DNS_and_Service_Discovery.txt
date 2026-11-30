@@ -1,0 +1,1380 @@
+KUBERNETES NETWORKING — CHAPTER 9
+DNS, COREDNS, SERVICE DISCOVERY, HEADLESS SERVICES, AND STATEFUL DNS
+===============================================================================
+
+Purpose
+-------
+This chapter explains how Kubernetes workloads discover Services and Pods by
+name. It covers:
+
+  * CoreDNS and the kube-dns Service
+  * Pod /etc/resolv.conf configuration
+  * nameserver, search domains, and ndots
+  * same-namespace and cross-namespace Service discovery
+  * normal and headless Service DNS behavior
+  * A, AAAA, CNAME, and SRV records
+  * IPv4, IPv6, and dual-stack DNS answers
+  * StatefulSet Pod identities and stable DNS names
+  * Pod hostname and subdomain
+  * cluster DNS versus upstream DNS
+  * DNS policies and custom DNS configuration
+  * DNS caching and NodeLocal DNSCache
+  * complete DNS packet flows
+  * troubleshooting methodology
+
+
+1. Why Kubernetes needs DNS
+---------------------------
+Pod and Service IP addresses are inconvenient for applications to remember and
+configure directly. Pods are temporary, and their IP addresses can change after
+recreation.
+
+Instead of hard-coding:
+
+  10.96.20.50
+
+an application can use:
+
+  backend.production.svc.cluster.local
+
+or, when permitted by its namespace search path:
+
+  backend
+
+Kubernetes DNS resolves the stable name into an address. The application then
+opens a separate connection to that address.
+
+Important distinction:
+
+  DNS performs name discovery.
+  DNS does not carry the later HTTP, database, or application traffic.
+
+
+2. CoreDNS
+----------
+CoreDNS is the usual DNS server implementation used by Kubernetes clusters.
+It normally runs as replicated Pods in the kube-system namespace.
+
+Inspect the Pods:
+
+  kubectl get pods -n kube-system -l k8s-app=kube-dns
+
+The label remains k8s-app=kube-dns for compatibility even though the server
+implementation is CoreDNS.
+
+CoreDNS obtains Kubernetes-related DNS information from cluster resources such
+as:
+
+  * Services
+  * EndpointSlices
+  * Namespaces
+  * Pods, for supported Pod-record use cases
+
+CoreDNS watches and caches relevant Kubernetes state rather than querying the
+API server from scratch for every individual DNS query.
+
+
+3. Why CoreDNS needs a Service
+------------------------------
+CoreDNS itself runs in Pods. Those Pod IPs can change. Workloads should not
+hard-code one CoreDNS Pod IP.
+
+Kubernetes therefore exposes CoreDNS through a stable ClusterIP Service,
+usually named kube-dns:
+
+  Name:       kube-dns
+  Namespace:  kube-system
+  Type:       ClusterIP
+  Ports:      53/UDP and 53/TCP
+
+Inspect it:
+
+  kubectl get service kube-dns -n kube-system
+
+Example:
+
+  NAME       TYPE        CLUSTER-IP   PORT(S)
+  kube-dns   ClusterIP   10.96.0.10   53/UDP,53/TCP
+
+Pod DNS flow:
+
+  Application Pod
+       -> kube-dns ClusterIP:53
+       -> Service data plane selects a CoreDNS endpoint
+       -> DNAT to a CoreDNS Pod IP
+       -> CoreDNS processes the query
+
+DNS therefore uses the same Service data-plane concepts learned earlier.
+
+
+4. How a Pod gets DNS configuration
+-----------------------------------
+When a Pod is created, kubelet supplies resolver configuration to the Pod.
+Inside the Pod, inspect:
+
+  cat /etc/resolv.conf
+
+A typical result is:
+
+  nameserver 10.96.0.10
+  search production.svc.cluster.local svc.cluster.local cluster.local
+  options ndots:5
+
+The exact addresses and cluster domain vary between clusters.
+
+The important fields are:
+
+  nameserver
+  search
+  options ndots
+
+
+5. nameserver
+-------------
+The nameserver line tells the operating-system resolver where to send DNS
+queries:
+
+  nameserver 10.96.0.10
+
+This address is normally the kube-dns ClusterIP.
+
+When the application asks the operating system to resolve a name, the resolver
+sends a DNS query to:
+
+  10.96.0.10:53
+
+
+6. Search domains
+-----------------
+Consider a Pod in the production namespace with:
+
+  search production.svc.cluster.local svc.cluster.local cluster.local
+
+If the application requests the short name:
+
+  backend
+
+the resolver can try names created by appending the search suffixes:
+
+  backend.production.svc.cluster.local
+  backend.svc.cluster.local
+  backend.cluster.local
+
+The first name identifies the backend Service in the production namespace.
+
+Search domains are why a Pod can normally use a short Service name for a
+Service in the same namespace.
+
+
+7. Kubernetes Service DNS name format
+-------------------------------------
+The normal fully qualified Service name follows:
+
+  <service>.<namespace>.svc.<cluster-domain>
+
+Example:
+
+  backend.production.svc.cluster.local
+
+Breakdown:
+
+  backend       = Service name
+  production    = namespace
+  svc           = Kubernetes Service DNS zone
+  cluster.local = cluster DNS domain
+
+cluster.local is common, but a cluster administrator can configure another
+cluster domain.
+
+
+8. Same-namespace lookup
+------------------------
+Assume:
+
+  Client Pod namespace: production
+  Service namespace:    production
+  Service name:         backend
+
+The client can usually use:
+
+  backend
+
+The resolver expands it to:
+
+  backend.production.svc.cluster.local
+
+The following can also work:
+
+  backend.production
+  backend.production.svc.cluster.local
+
+
+9. Cross-namespace lookup
+-------------------------
+Assume:
+
+  Client Pod namespace: frontend
+  Service namespace:    production
+  Service name:         backend
+
+The short name backend is initially searched relative to the frontend
+namespace:
+
+  backend.frontend.svc.cluster.local
+
+To reach the intended Service, use:
+
+  backend.production
+
+or the full name:
+
+  backend.production.svc.cluster.local
+
+Memory rule:
+
+  Same namespace:      service-name
+  Different namespace: service-name.namespace
+
+
+10. FQDN and the trailing dot
+-----------------------------
+FQDN means Fully Qualified Domain Name.
+
+Example:
+
+  backend.production.svc.cluster.local
+
+The explicit absolute form ends with a dot:
+
+  backend.production.svc.cluster.local.
+
+The trailing dot tells the resolver that the name is complete and that search
+suffixes should not be appended.
+
+
+11. Understanding ndots:5
+-------------------------
+A Pod commonly contains:
+
+  options ndots:5
+
+ndots influences whether the resolver first treats a name as relative and
+tries search-domain expansion. A name with fewer than five dots will commonly
+trigger search-suffix attempts.
+
+Example:
+
+  backend
+
+has zero dots, so the search domains are useful.
+
+An external-looking name:
+
+  api.example.com
+
+has only two dots. With ndots:5, it can cause attempts such as:
+
+  api.example.com.production.svc.cluster.local
+  api.example.com.svc.cluster.local
+  api.example.com.cluster.local
+  api.example.com
+
+This can create extra DNS queries before the external name is resolved.
+
+The absolute name:
+
+  api.example.com.
+
+avoids search-suffix expansion.
+
+
+12. What a DNS record is
+------------------------
+A DNS record is an entry containing a particular kind of information about a
+DNS name.
+
+Example:
+
+  backend.production.svc.cluster.local -> 10.96.20.50
+
+The record type describes the kind of answer, such as IPv4 address, IPv6
+address, alias, or service port information.
+
+
+13. A record
+------------
+An A record maps a DNS name to an IPv4 address.
+
+  DNS name -> IPv4 address
+
+Example:
+
+  backend.production.svc.cluster.local
+      -> 10.96.20.50
+
+Query it explicitly:
+
+  dig A backend.production.svc.cluster.local
+
+or:
+
+  nslookup -type=A backend.production.svc.cluster.local
+
+Memory rule:
+
+  A -> IPv4
+
+
+14. AAAA record
+---------------
+An AAAA record, pronounced "quad-A," maps a DNS name to an IPv6 address.
+
+  DNS name -> IPv6 address
+
+Example:
+
+  backend.production.svc.cluster.local
+      -> fd00:10:96::50
+
+Query it explicitly:
+
+  dig AAAA backend.production.svc.cluster.local
+
+or:
+
+  nslookup -type=AAAA backend.production.svc.cluster.local
+
+Memory rule:
+
+  AAAA -> IPv6
+
+
+15. Why DNS queries include a record type
+-----------------------------------------
+A DNS query does not merely ask:
+
+  What is backend.production?
+
+It asks for a particular type of data, such as:
+
+  Give me the A record for backend.production.
+
+Meaning:
+
+  Give me the IPv4 address.
+
+Or:
+
+  Give me the AAAA record for backend.production.
+
+Meaning:
+
+  Give me the IPv6 address.
+
+Usually the application does not construct the DNS packet manually. It calls
+an operating-system resolver function such as getaddrinfo(). The resolver may
+send both A and AAAA queries to discover which address families are available.
+
+Flow:
+
+  Application
+       -> operating-system resolver
+       -> A and/or AAAA DNS query
+       -> CoreDNS answer
+
+
+16. Other important DNS record types
+------------------------------------
+  A:
+    name -> IPv4 address
+
+  AAAA:
+    name -> IPv6 address
+
+  CNAME:
+    name -> another DNS name
+
+  SRV:
+    service name -> target hostname and port
+
+  MX:
+    domain -> mail server
+
+  TXT:
+    arbitrary text, commonly used for verification and policy information
+
+
+17. Purpose of IP addresses
+---------------------------
+IPv4 and IPv6 have the same fundamental purpose:
+
+  They identify network interfaces/endpoints so IP packets can be routed from
+  a source to a destination.
+
+An IP packet contains:
+
+  Source IP:      who sent it / where a response should be addressed
+  Destination IP: where routers should forward it
+
+
+18. IPv4
+--------
+IPv4 uses 32-bit addresses.
+
+Examples:
+
+  192.168.1.20
+  10.244.1.8
+
+The address space contains roughly 4.3 billion possible values, many of which
+are reserved for special purposes. Public IPv4 space is limited, so private
+networks and NAT are widely used.
+
+Common private IPv4 ranges:
+
+  10.0.0.0/8
+  172.16.0.0/12
+  192.168.0.0/16
+
+IPv4 DNS address record:
+
+  A
+
+
+19. IPv6
+--------
+IPv6 uses 128-bit addresses.
+
+Examples:
+
+  2001:db8::25
+  fd00:10:244::8
+
+IPv6 provides an extremely large address space. It was introduced primarily
+because public IPv4 addresses are limited. It also modernizes mechanisms such
+as address configuration and neighbor discovery and does not use broadcast in
+the IPv4 sense.
+
+IPv6 DNS address record:
+
+  AAAA
+
+IPv6 can reduce the need for address-sharing NAT, but it does not remove the
+need for firewalling or security policy.
+
+
+20. IPv4-only, IPv6-only, and dual-stack clusters
+-------------------------------------------------
+IPv4-only Service:
+
+  ClusterIP: 10.96.20.50
+  A record:  10.96.20.50
+
+IPv6-only Service:
+
+  ClusterIP: fd00:10:96::50
+  AAAA record: fd00:10:96::50
+
+Dual-stack Service:
+
+  IPv4 ClusterIP: 10.96.20.50
+  IPv6 ClusterIP: fd00:10:96::50
+
+CoreDNS can answer:
+
+  A query    -> 10.96.20.50
+  AAAA query -> fd00:10:96::50
+
+The application or operating system then chooses which returned address to
+connect to, based on available connectivity and address-selection behavior.
+
+DNS supplies the available records; it does not necessarily make the final
+connection choice.
+
+
+21. Normal ClusterIP Service DNS
+--------------------------------
+Assume:
+
+  Service name: backend
+  Namespace:    production
+  ClusterIP:    10.96.20.50
+
+CoreDNS provides an A record:
+
+  backend.production.svc.cluster.local
+      -> 10.96.20.50
+
+For IPv6, CoreDNS can provide an AAAA record.
+
+Complete flow:
+
+  1. Client resolves backend.production.
+  2. CoreDNS returns the Service ClusterIP.
+  3. Client connects to ClusterIP:servicePort.
+  4. Service data plane selects a ready endpoint.
+  5. DNAT changes ClusterIP:port to PodIP:targetPort.
+  6. CNI delivers the packet to the selected Pod.
+
+CoreDNS does not normally select the backend Pod for a standard ClusterIP
+Service. It returns the stable ClusterIP; the Service data plane selects a
+backend.
+
+
+22. DNS traffic versus application traffic
+-------------------------------------------
+DNS query:
+
+  Client Pod -> CoreDNS -> DNS response
+
+Application connection after resolution:
+
+  Client Pod -> resolved ClusterIP -> Service data plane -> backend Pod
+
+The HTTP or database traffic does not travel through CoreDNS.
+
+
+23. Complete DNS query packet flow
+----------------------------------
+Suppose a Pod resolves:
+
+  backend.production.svc.cluster.local
+
+Detailed flow:
+
+  1. Application calls the operating-system resolver.
+  2. Resolver reads /etc/resolv.conf.
+  3. It identifies the kube-dns nameserver ClusterIP.
+  4. Pod creates a DNS query, normally starting with UDP port 53.
+  5. Pod routing sends it toward the kube-dns ClusterIP.
+  6. Node Service data plane recognizes ClusterIP:53.
+  7. A ready CoreDNS endpoint is selected.
+  8. DNAT rewrites the destination to a CoreDNS Pod IP.
+  9. CNI networking delivers the query to that CoreDNS Pod.
+ 10. CoreDNS answers from its Kubernetes-derived DNS state.
+ 11. CoreDNS sends the response.
+ 12. Connection tracking reverses the Service translation.
+ 13. The querying Pod receives the DNS response.
+ 14. The application creates a separate connection to the returned address.
+
+
+24. Why DNS uses UDP and TCP port 53
+------------------------------------
+Most ordinary DNS queries begin with UDP port 53 because UDP has low overhead.
+
+DNS also supports TCP port 53 for cases such as:
+
+  * responses too large for the usable UDP response
+  * retry after a truncated UDP response
+  * resolver/server behavior requiring TCP
+
+This is why the kube-dns Service normally exposes both:
+
+  53/UDP
+  53/TCP
+
+NetworkPolicy rules should consider both protocols.
+
+
+25. Headless Service
+--------------------
+A headless Service is configured with:
+
+  spec:
+    clusterIP: None
+
+Example:
+
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: database
+    namespace: production
+  spec:
+    clusterIP: None
+    selector:
+      app: database
+    ports:
+      - name: database
+        port: 5432
+
+It has no ordinary ClusterIP virtual frontend.
+
+
+26. Headless Service DNS result
+-------------------------------
+Suppose the selected endpoints are:
+
+  10.244.1.8
+  10.244.2.9
+  10.244.3.7
+
+The lookup:
+
+  database.production.svc.cluster.local
+
+can return multiple A records:
+
+  10.244.1.8
+  10.244.2.9
+  10.244.3.7
+
+For IPv6 endpoints, it can return multiple AAAA records.
+
+Comparison:
+
+  Normal Service:
+    DNS name -> ClusterIP -> Service data plane -> selected Pod
+
+  Headless Service:
+    DNS name -> endpoint/Pod IPs -> client chooses/connects directly
+
+
+27. Who load-balances a headless Service?
+-----------------------------------------
+There is no ordinary ClusterIP frontend to select a backend. The client,
+resolver, or application library chooses among the returned addresses.
+
+Possible behavior:
+
+  * choose the first answer
+  * try each answer on failure
+  * randomize answers
+  * implement application-specific member selection
+  * discover leaders and followers separately
+
+DNS returning multiple records does not guarantee perfectly even traffic.
+
+
+28. Why use a headless Service?
+-------------------------------
+Headless Services are useful when applications need direct knowledge of their
+members, including:
+
+  * databases
+  * StatefulSets
+  * clustered brokers
+  * distributed storage systems
+  * leader/follower systems
+  * peer discovery
+
+
+29. CNAME and ExternalName Service
+----------------------------------
+An ExternalName Service maps a Kubernetes Service name to another DNS name.
+
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: external-database
+    namespace: production
+  spec:
+    type: ExternalName
+    externalName: database.example.com
+
+DNS behavior:
+
+  external-database.production.svc.cluster.local
+      -> CNAME database.example.com
+
+The resolver then resolves database.example.com.
+
+Important:
+
+  * No ordinary ClusterIP proxy path is used.
+  * Redirection happens at the DNS-name level.
+  * HTTP Host headers and TLS certificate names may matter when the alias and
+    external destination names differ.
+
+
+30. SRV records
+---------------
+SRV records provide service target hostname and port information. Kubernetes
+creates SRV records for named Service ports.
+
+Example port:
+
+  ports:
+    - name: database
+      protocol: TCP
+      port: 5432
+
+Query name:
+
+  _database._tcp.database.production.svc.cluster.local
+
+For a normal Service, the answer points to the Service name and port.
+
+For a headless Service, answers can identify individual Pod DNS names and
+their ports.
+
+
+31. Pod hostname and subdomain
+------------------------------
+A Pod can specify:
+
+  spec:
+    hostname: database-0
+    subdomain: database
+
+In namespace production, its intended FQDN is:
+
+  database-0.database.production.svc.cluster.local
+
+Breakdown:
+
+  database-0  = individual Pod hostname
+  database    = Pod DNS subdomain
+  production  = namespace
+  svc         = Kubernetes Service zone
+  cluster.local = cluster domain
+
+
+32. Does subdomain mean Service?
+--------------------------------
+The Pod subdomain field is a DNS identity setting. It is not itself a direct
+object reference in the same way as some explicit reference fields.
+
+However, for cluster DNS to publish the supported per-Pod FQDN record, the
+normal design uses a headless Service in the same namespace whose name matches
+the Pod subdomain:
+
+  Pod subdomain:         database
+  Headless Service name: database
+
+The headless Service selector must include the Pod as an endpoint.
+
+Then CoreDNS can publish:
+
+  database-0.database.production.svc.cluster.local
+      -> current Pod IP
+
+Practical memory rule:
+
+  hostname:
+    individual member name
+
+  subdomain:
+    DNS group that member belongs to
+
+  same-named headless Service:
+    connects that group to Kubernetes DNS endpoint discovery
+
+
+33. Complete Pod hostname/subdomain example
+-------------------------------------------
+Headless Service:
+
+  apiVersion: v1
+  kind: Service
+  metadata:
+    name: database
+    namespace: production
+  spec:
+    clusterIP: None
+    selector:
+      app: database
+    ports:
+      - name: db
+        port: 5432
+
+Pod:
+
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: database-pod
+    namespace: production
+    labels:
+      app: database
+  spec:
+    hostname: database-0
+    subdomain: database
+    containers:
+      - name: database
+        image: postgres
+
+Result:
+
+  Hostname:
+    database-0
+
+  FQDN:
+    database-0.database.production.svc.cluster.local
+
+  A record in an IPv4 cluster:
+    FQDN -> Pod IPv4 address
+
+  AAAA record in an IPv6 cluster:
+    FQDN -> Pod IPv6 address
+
+
+34. Deployment with three replicas
+-----------------------------------
+A Deployment with three replicas creates three interchangeable Pods.
+
+Example names:
+
+  web-7d849b7c6-xp2kd
+  web-7d849b7c6-k8lmq
+  web-7d849b7c6-q7abc
+
+If one dies, its replacement normally has a different generated name and IP.
+The replicas are treated as equivalent workers.
+
+Common uses:
+
+  * stateless web frontends
+  * REST APIs
+  * stateless workers
+  * reverse proxies
+
+Deployment memory model:
+
+  I need three equivalent workers. I do not care which one handles a request.
+
+
+35. StatefulSet with three replicas
+-----------------------------------
+A StatefulSet creates separate Pods with predictable ordinal identities:
+
+  database-0
+  database-1
+  database-2
+
+These are different Pods, not one Pod running simultaneously on multiple
+nodes.
+
+Each Pod has:
+
+  * its own Pod IP
+  * its own stable Pod name/ordinal
+  * normally its own persistent volume when volumeClaimTemplates are used
+  * a stable DNS identity when paired with the appropriate headless Service
+
+The scheduler can place them on different nodes, but one-per-node placement is
+not automatically guaranteed. Pod anti-affinity or topology spread constraints
+are used when distribution is required.
+
+
+36. StatefulSet replacement behavior
+-------------------------------------
+If database-1 fails, StatefulSet recreates the member named:
+
+  database-1
+
+Its Pod IP can change, but the stable identity remains:
+
+  Pod name: database-1
+  Volume:   data-database-1
+  DNS:      database-1.database.production.svc.cluster.local
+
+DNS is updated to the current Pod address.
+
+
+37. StatefulSet serviceName and stable DNS
+------------------------------------------
+A StatefulSet commonly specifies:
+
+  spec:
+    serviceName: database
+
+and uses a headless Service named database.
+
+For StatefulSet database in namespace production, the member DNS names are:
+
+  database-0.database.production.svc.cluster.local
+  database-1.database.production.svc.cluster.local
+  database-2.database.production.svc.cluster.local
+
+Conceptually:
+
+  StatefulSet Pod ordinal
+      + headless serviceName
+      + namespace
+      + Service zone and cluster domain
+      = stable Pod FQDN
+
+
+38. Deployment versus StatefulSet
+---------------------------------
+Deployment:
+
+  * replicas are interchangeable
+  * generated Pod names
+  * replacement identity normally changes
+  * typically stateless workloads
+  * replicas are usually created/replaced without member identity ordering
+
+StatefulSet:
+
+  * replicas have stable ordinal identities
+  * predictable names such as database-0
+  * replacement retains its ordinal identity
+  * commonly one persistent volume per member
+  * commonly ordered creation, scaling, and update behavior
+  * useful for stateful or clustered software
+
+Important:
+
+  StatefulSet does not automatically turn an application into a safe
+  distributed database. The application must implement replication,
+  consistency, leader election, backup, and failover as required.
+
+
+39. Cluster DNS
+---------------
+Cluster DNS is the DNS service responsible for Kubernetes-specific names.
+It normally understands names under the configured cluster domain, such as:
+
+  backend.production.svc.cluster.local
+
+For a normal Service it may answer:
+
+  backend.production.svc.cluster.local
+      -> 10.96.20.50
+
+This answer comes from Kubernetes-derived Service data.
+
+
+40. Upstream DNS resolver
+-------------------------
+An upstream resolver handles names CoreDNS does not own, such as:
+
+  www.example.com
+  github.com
+  google.com
+
+The upstream can be:
+
+  * an organization's DNS server
+  * a cloud VPC/VNet resolver
+  * a resolver configured on the node
+  * a public resolver, if deliberately configured
+
+CoreDNS forwarding behavior depends on its Corefile configuration.
+
+
+41. Internal name resolution
+----------------------------
+For:
+
+  backend.production.svc.cluster.local
+
+the flow is:
+
+  Pod asks CoreDNS
+       -> CoreDNS recognizes the Kubernetes cluster zone
+       -> CoreDNS finds the Service information
+       -> CoreDNS returns the ClusterIP or endpoint records
+
+CoreDNS answers this from Kubernetes DNS data.
+
+
+42. External name resolution
+----------------------------
+For:
+
+  www.example.com
+
+the flow is:
+
+  Pod asks CoreDNS
+       -> CoreDNS does not own example.com
+       -> CoreDNS forwards the query to an upstream resolver
+       -> upstream resolves the public name
+       -> response returns to CoreDNS
+       -> CoreDNS returns it to the Pod
+
+Compact rule:
+
+  Kubernetes cluster name -> CoreDNS answers using cluster data
+  External name           -> CoreDNS forwards to upstream DNS
+
+
+43. DNS policy: ClusterFirst
+----------------------------
+The common default for ordinary Pods is:
+
+  dnsPolicy: ClusterFirst
+
+Cluster names are resolved through cluster DNS. Queries outside the cluster
+domain are forwarded by CoreDNS to configured upstream resolvers.
+
+
+44. DNS policy: Default
+-----------------------
+  dnsPolicy: Default
+
+The Pod uses DNS behavior derived from the node's resolver configuration,
+subject to kubelet and runtime handling.
+
+Default does not mean the normal Kubernetes cluster-first policy. It refers to
+the node-derived configuration.
+
+
+45. DNS policy: ClusterFirstWithHostNet
+---------------------------------------
+A Pod using:
+
+  hostNetwork: true
+
+shares the node network namespace. To retain cluster-first DNS behavior, it
+commonly uses:
+
+  dnsPolicy: ClusterFirstWithHostNet
+
+
+46. DNS policy: None and dnsConfig
+----------------------------------
+  dnsPolicy: None
+
+allows explicit DNS settings through dnsConfig.
+
+Example:
+
+  spec:
+    dnsPolicy: None
+    dnsConfig:
+      nameservers:
+        - 1.1.1.1
+      searches:
+        - example.internal
+      options:
+        - name: ndots
+          value: "2"
+
+This is useful for specialized requirements, but incorrect settings can break
+Kubernetes Service discovery.
+
+
+47. CoreDNS configuration
+-------------------------
+CoreDNS is commonly configured through the coredns ConfigMap:
+
+  kubectl get configmap coredns -n kube-system -o yaml
+
+The Corefile can configure plugins for:
+
+  * Kubernetes records
+  * forwarding external queries
+  * caching
+  * health and readiness
+  * logging and errors
+  * metrics
+  * loop detection
+  * DNS answer load balancing
+
+Do not modify production CoreDNS configuration casually.
+
+
+48. DNS caching
+---------------
+DNS caching reduces query latency and load.
+
+Caching can occur in:
+
+  * the application
+  * the operating-system/runtime resolver
+  * NodeLocal DNSCache, if deployed
+  * CoreDNS
+  * upstream resolvers
+
+DNS records include TTL values that indicate how long answers may be cached.
+
+Trade-off:
+
+  Longer caching -> fewer queries, but slower visibility of address changes
+  Shorter caching -> faster updates, but more DNS load
+
+This is important for headless Services because their answers contain changing
+endpoint addresses.
+
+
+49. NodeLocal DNSCache
+----------------------
+Some clusters deploy a DNS caching agent on each node.
+
+Flow:
+
+  Pod
+       -> node-local DNS cache
+       -> cached answer if present
+       -> otherwise CoreDNS
+
+Potential benefits:
+
+  * lower lookup latency
+  * fewer repeated CoreDNS requests
+  * reduced UDP conntrack pressure
+  * improved resilience to some cluster-network issues
+
+It is optional and is not present in every cluster.
+
+
+50. DNS troubleshooting commands
+--------------------------------
+Inspect Pod resolver configuration:
+
+  kubectl exec -it <pod> -- cat /etc/resolv.conf
+
+Test a Kubernetes Service name:
+
+  kubectl exec -it <pod> -- nslookup kubernetes.default
+  kubectl exec -it <pod> -- nslookup backend.production
+
+Using dig when installed:
+
+  dig A backend.production.svc.cluster.local
+  dig AAAA backend.production.svc.cluster.local
+  dig SRV _database._tcp.database.production.svc.cluster.local
+
+Inspect CoreDNS Pods:
+
+  kubectl get pods -n kube-system -l k8s-app=kube-dns
+
+Inspect CoreDNS logs:
+
+  kubectl logs -n kube-system -l k8s-app=kube-dns
+
+Inspect kube-dns Service:
+
+  kubectl get service kube-dns -n kube-system
+
+Inspect CoreDNS endpoints:
+
+  kubectl get endpointslices -n kube-system \
+    -l kubernetes.io/service-name=kube-dns
+
+Inspect an application Service and endpoints:
+
+  kubectl get service backend -n production
+  kubectl get endpointslices -n production \
+    -l kubernetes.io/service-name=backend
+
+
+51. Progressive lookup testing
+------------------------------
+If this fails:
+
+  nslookup backend
+
+try:
+
+  nslookup backend.production
+
+then:
+
+  nslookup backend.production.svc.cluster.local
+
+then the explicit absolute form:
+
+  nslookup backend.production.svc.cluster.local.
+
+This can reveal problems with namespace search paths, cluster domains, or the
+DNS record itself.
+
+
+52. DNS success does not prove Service health
+---------------------------------------------
+A normal Service DNS name can resolve to its ClusterIP even when the Service
+has no ready backend endpoints.
+
+Possible situation:
+
+  DNS lookup: succeeds
+  ClusterIP connection: fails
+
+Therefore separate the questions:
+
+  1. Did the name resolve?
+  2. Is the Service data plane working?
+  3. Are ready endpoints present?
+  4. Can the CNI reach those Pods?
+  5. Is the application listening on targetPort?
+
+
+53. Distinguishing failure types
+--------------------------------
+Name fails, direct IP works:
+
+  Likely DNS or resolver configuration problem.
+
+Name resolves, ClusterIP fails:
+
+  Likely Service, EndpointSlice, Service data plane, CNI, NetworkPolicy, or
+  application problem.
+
+Cluster names work, external names fail:
+
+  Likely CoreDNS upstream forwarding or upstream resolver problem.
+
+External names work, Kubernetes Service names fail:
+
+  Likely Kubernetes DNS plugin, namespace, Service record, permissions, or
+  cluster-domain problem.
+
+
+54. NetworkPolicy and DNS
+-------------------------
+DNS queries are network traffic. A restrictive egress NetworkPolicy can block
+DNS even when CoreDNS is healthy.
+
+Policies commonly need to permit DNS traffic to the appropriate DNS endpoints
+or namespace on:
+
+  UDP port 53
+  TCP port 53
+
+Exact selectors and addresses depend on the cluster implementation.
+
+
+55. Common mistakes
+-------------------
+  * Using only a Service short name from the wrong namespace.
+  * Assuming DNS success guarantees ready endpoints.
+  * Service selector does not match Pod labels.
+  * Incorrect Service targetPort.
+  * CoreDNS Pods are unhealthy.
+  * kube-dns Service has no ready EndpointSlices.
+  * NetworkPolicy blocks UDP or TCP port 53.
+  * Pod has an unintended dnsPolicy.
+  * External names cause extra queries because of ndots and search domains.
+  * Applications cache old headless-Service endpoint answers.
+  * Incorrect CoreDNS upstream configuration creates failures or loops.
+  * StatefulSet headless Service name does not match serviceName/subdomain.
+
+
+56. Complete normal Service discovery flow
+------------------------------------------
+  Application requests:
+    backend.production
+
+  Resolver expands:
+    backend.production.svc.cluster.local
+
+  CoreDNS returns:
+    10.96.20.50
+
+  Client connects:
+    10.96.20.50:80
+
+  Service data plane performs DNAT:
+    10.96.20.50:80 -> 10.244.2.9:8080
+
+  CNI delivers to:
+    backend Pod
+
+
+57. Complete headless Service discovery flow
+--------------------------------------------
+  Application requests:
+    database.production
+
+  CoreDNS returns:
+    10.244.1.8
+    10.244.2.9
+    10.244.3.7
+
+  Client/application chooses an endpoint.
+
+  Client connects directly to that endpoint's Pod IP.
+
+There is no ordinary ClusterIP Service DNAT step.
+
+
+58. Complete ExternalName flow
+------------------------------
+  Application requests:
+    external-database.production
+
+  CoreDNS returns:
+    CNAME database.example.com
+
+  Resolver looks up:
+    database.example.com
+
+  Upstream DNS returns:
+    external address
+
+  Application connects to:
+    external destination
+
+
+59. Core memory model
+---------------------
+Pod DNS configuration:
+
+  kubelet
+       -> writes Pod /etc/resolv.conf
+       -> nameserver points to kube-dns ClusterIP
+
+DNS query path:
+
+  Application
+       -> operating-system resolver
+       -> search domain / ndots processing
+       -> kube-dns ClusterIP:53
+       -> Service data plane
+       -> CoreDNS Pod
+
+CoreDNS decision:
+
+  Kubernetes cluster name
+       -> answer from Kubernetes-derived DNS data
+
+  External name
+       -> forward to configured upstream resolver
+
+Service discovery:
+
+  Normal Service:
+    DNS name -> ClusterIP -> Service data plane -> selected Pod
+
+  Headless Service:
+    DNS name -> endpoint IPs -> client selects -> Pod
+
+  ExternalName Service:
+    Kubernetes DNS name -> CNAME -> external DNS name
+
+
+60. Final takeaways
+-------------------
+  * CoreDNS normally provides cluster DNS in Kubernetes.
+  * Pods send DNS queries to the stable kube-dns ClusterIP.
+  * kubelet configures Pod /etc/resolv.conf based on DNS policy.
+  * Search domains enable short same-namespace Service names.
+  * Cross-namespace lookups normally use service.namespace.
+  * ndots can cause multiple search-suffix attempts.
+  * An A record contains an IPv4 address.
+  * An AAAA record contains an IPv6 address.
+  * The resolver explicitly asks for a record type, often on behalf of the
+    application through getaddrinfo().
+  * A dual-stack Service can have both A and AAAA records.
+  * A normal Service name resolves to a ClusterIP.
+  * A headless Service name resolves to endpoint/Pod addresses.
+  * DNS discovers addresses; it does not carry application traffic.
+  * The Service data plane selects a backend for normal ClusterIP traffic.
+  * A Pod's hostname is its individual identity; subdomain is its DNS group.
+  * A same-named headless Service is normally used to publish stable Pod FQDNs.
+  * StatefulSet replicas are separate Pods with stable ordinal identities.
+  * StatefulSet Pods are not automatically guaranteed to run one per node.
+  * Cluster DNS answers Kubernetes names; upstream DNS handles external names.
+  * DNS may use UDP or TCP port 53.
+  * Successful name resolution does not prove application connectivity.
+
+
+Official references
+-------------------
+DNS for Services and Pods:
+  https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/
+
+Debugging DNS Resolution:
+  https://kubernetes.io/docs/tasks/administer-cluster/dns-debugging-resolution/
+
+Using CoreDNS for Service Discovery:
+  https://kubernetes.io/docs/tasks/administer-cluster/coredns/
+
+Customizing DNS Service:
+  https://kubernetes.io/docs/tasks/administer-cluster/dns-custom-nameservers/
+
