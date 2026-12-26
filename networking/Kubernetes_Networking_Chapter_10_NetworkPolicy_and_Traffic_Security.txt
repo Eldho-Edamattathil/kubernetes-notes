@@ -1,0 +1,375 @@
+KUBERNETES NETWORKING — CHAPTER 10
+NETWORKPOLICY AND TRAFFIC SECURITY
+========================================================================
+
+1. Routing, permission, and enforcement
+---------------------------------------
+Routing and the CNI dataplane provide a path to a Pod. NetworkPolicy
+controls which connections may use that path. A Service can resolve in
+DNS, have healthy EndpointSlices, and still be unreachable from a
+particular client because its traffic is filtered.
+
+NetworkPolicy is a namespaced Kubernetes API resource. The API server
+stores the object. A compatible networking implementation observes it
+and enforces the rules through its dataplane, for example with eBPF or
+packet-filter rules. Successful kubectl apply confirms API acceptance.
+Verify actual enforcement with connectivity tests.
+
+Standard NetworkPolicy filters at Layers 3 and 4. It describes peers
+using Pod and namespace labels or IP CIDRs, and matches transport
+protocols and destination ports. TCP, UDP, and SCTP are covered by the
+API, with SCTP support depending on the implementation. Behavior for
+protocols such as ICMP can vary. Use a TCP or UDP test that matches the
+application when checking a policy.
+
+
+2. Ingress, egress, and isolation
+---------------------------------
+For a connection initiated by frontend toward backend:
+
+  frontend egress  -->  backend ingress
+
+Ingress means new connections entering the selected Pod. Egress means
+new connections initiated by the selected Pod. These two directions are
+independent. A Pod is open in a direction by default. It becomes
+isolated for that direction when at least one policy selects it and
+includes the direction in policyTypes.
+
+For an isolated direction, the allowed connections are the union of
+all the applicable rules. For a Pod-to-Pod connection, both the source
+egress check and the destination ingress check must pass. An open
+direction passes the NetworkPolicy check automatically. The application,
+routing, and any other filters still need to work.
+
+Reply traffic for an allowed connection is implicitly permitted. For
+example, the database can answer a connection the backend initiated.
+A separate connection initiated by the database is subject to its own
+egress and the destination's ingress. The CNI determines how already
+established connections behave after a policy or label change. Use new
+connections to verify policy changes.
+
+
+3. Reading a policy
+-------------------
+The top-level spec.podSelector identifies the Pods protected by this
+policy. It only selects Pods in metadata.namespace. An empty selector
+{} selects every Pod in that namespace.
+
+policyTypes identifies the directions the policy applies to. Set it
+explicitly in examples and operational manifests. If omitted, Ingress
+is inferred, and Egress is also inferred when egress rules exist.
+
+The ingress list permits incoming connections. Its from entries
+describe source peers. The egress list permits outgoing connections.
+Its to entries describe destination peers. The ports list describes
+the destination protocol and port, even on egress.
+
+Within one rule, the peer condition and the port condition must both
+match. Multiple peers, ports, and rules are alternatives within their
+respective lists. Omitting a peer or ports constraint in an allow rule
+leaves that dimension unrestricted. A rule containing {} allows all
+connections for its direction. A direction with no rules grants no
+connections through that policy.
+
+Policies have additive allow semantics, with no priority order. If one
+policy allows frontend and another allows monitoring, both can connect.
+A default-deny policy contributes an empty allow list and establishes
+isolation. An applicable broad allow remains effective until you change
+or remove it. Standard NetworkPolicy has no overriding deny rule.
+
+
+4. Default deny
+---------------
+The following policy isolates all Pods in production in both directions.
+It contributes no ingress or egress allowances.
+
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: default-deny-all
+    namespace: production
+  spec:
+    podSelector: {}
+    policyTypes:
+      - Ingress
+      - Egress
+
+For ingress-only isolation, keep just Ingress. For egress-only isolation,
+keep just Egress. Keep an explicit list of required flows before applying
+both directions, including name resolution and infrastructure access.
+
+Compare these YAML forms for a policy that selects Pods for ingress:
+
+  ingress: []          # This policy adds no incoming allowances.
+
+  ingress:
+    - {}               # This policy allows all incoming connections.
+
+The same distinction applies to egress. You can isolate a single
+application by using matchLabels under spec.podSelector instead of {}.
+
+
+5. Pod and namespace selectors
+------------------------------
+A podSelector inside a from or to entry, on its own, matches Pods in
+the policy's own namespace. A namespaceSelector on its own matches
+all Pods in the selected namespaces. Namespace selectors match labels
+on Namespace objects. Kubernetes supplies the namespace-name label
+kubernetes.io/metadata.name. Custom labels such as team=platform work
+when the corresponding Namespace objects carry those labels.
+
+Both selectors within one peer entry are combined with AND. This peer
+matches only Pods labeled app=gateway in namespace gateway-system:
+
+  from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway-system
+      podSelector:
+        matchLabels:
+          app: gateway
+
+Two separate entries are combined with OR. This version allows any
+Pod in gateway-system, plus any app=gateway Pod in the policy namespace:
+
+  from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway-system
+    - podSelector:
+        matchLabels:
+          app: gateway
+
+Check the list dashes and indentation. The same distinction applies to
+egress to entries. Inspect labels with kubectl get namespaces
+--show-labels and kubectl get pods -n production --show-labels.
+
+
+6. IP blocks, NAT, and Service ports
+------------------------------------
+Use stable labels to select workload peers. An ipBlock is useful for
+external networks and supports a CIDR with optional exclusions:
+
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.0/24
+            except:
+              - 203.0.113.128/25
+      ports:
+        - protocol: TCP
+          port: 443
+
+This illustrative rule allows TCP 443 to the lower half of the CIDR.
+The exclusion narrows this peer match. Another rule can grant access
+to the excluded addresses. Substitute your approved external CIDR
+when implementing a real policy.
+
+The API does not specify a universal order between NetworkPolicy
+enforcement and address rewriting. An ingress source may appear as
+the original client, a load balancer, or a node. An egress destination
+may appear as an original Service address or a translated destination.
+Check the actual visibility at the policy enforcement point when using
+ipBlock with Services, NAT, NodePort, or LoadBalancer.
+
+For a backend Service exposing port 80 with targetPort 8080, the client
+uses backend:80, while ingress policy on the backend Pod describes the
+Pod listener on TCP 8080. Check Service translation and verify the
+behavior of your CNI for policy applied to Service-bound traffic.
+Standard NetworkPolicy peers select Pods, namespaces, or CIDRs.
+
+
+7. Three-tier application
+-------------------------
+Assume production contains app=frontend on TCP 80, app=backend on TCP
+8080, and app=database on TCP 5432. The Gateway proxy runs as app=gateway
+in gateway-system. Confirm the proxy Pod labels and actual source seen
+by the CNI before using them in a policy.
+
+  Initiator             Destination           Destination port
+  Gateway proxy         Frontend              TCP 80
+  Frontend              Backend               TCP 8080
+  Backend               Database              TCP 5432
+  DNS-using app Pods    Cluster resolver      UDP and TCP 53
+
+With default deny in production, allow the Gateway peer from section 5
+in an ingress policy selecting app=frontend on TCP 80. If the Gateway
+proxy is itself egress-isolated, allow the corresponding frontend
+destination in the Gateway's namespace as well.
+
+Allow ingress into the backend from the frontend:
+
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-frontend-to-backend
+    namespace: production
+  spec:
+    podSelector:
+      matchLabels:
+        app: backend
+    policyTypes:
+      - Ingress
+    ingress:
+      - from:
+          - podSelector:
+              matchLabels:
+                app: frontend
+        ports:
+          - protocol: TCP
+            port: 8080
+
+For frontends isolated by default deny, also apply this egress policy:
+
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-frontend-egress-to-backend
+    namespace: production
+  spec:
+    podSelector:
+      matchLabels:
+        app: frontend
+    policyTypes:
+      - Egress
+    egress:
+      - to:
+          - podSelector:
+              matchLabels:
+                app: backend
+        ports:
+          - protocol: TCP
+            port: 8080
+
+Use the same two sides for backend-to-database. In the ingress policy,
+select app=database and permit app=backend on TCP 5432. In the egress
+policy, select app=backend and permit app=database on TCP 5432.
+
+Grant database egress only for required initiated traffic, such as
+replication or backups. An external API allowance can be scoped to an
+approved IP range and TCP 443, when the destination has suitable stable
+addresses. Standard NetworkPolicy has no DNS-name-based peer rule.
+
+
+8. DNS and default-deny egress
+------------------------------
+Chapter 9 traced Pod lookups through the kube-dns Service to CoreDNS.
+An egress-isolated app Pod needs permission to reach its configured
+resolver. A common example for clusters using CoreDNS endpoints is:
+
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-dns
+    namespace: production
+  spec:
+    podSelector: {}
+    policyTypes:
+      - Egress
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+
+Confirm the actual CoreDNS labels, the Pod's /etc/resolv.conf, and the
+cluster's enforcement behavior. NodeLocal DNSCache and custom resolvers
+can change which address or peer must be allowed. If CoreDNS is itself
+ingress-isolated, its policy must permit the incoming query.
+
+Allowing DNS authorizes lookups. The subsequent HTTP or database
+connection is evaluated separately. For a diagnostic comparison, try
+the Service name and its IP from the same source Pod when the app
+protocol supports equivalent tests.
+
+
+9. Scope and exceptions
+-----------------------
+Standard NetworkPolicy expresses network-level access. Use TLS or
+another encryption mechanism for confidentiality, and use application
+authorization for decisions about individual users. HTTP hostnames,
+paths, methods, and headers require a Layer 7 proxy or other policy
+implementation that understands the application protocol.
+
+A Pod's own traffic and traffic between a Pod and its hosting node have
+special treatment. The standard API allows a Pod to access itself and
+exempts traffic to and from its hosting node. hostNetwork traffic can
+be implementation-dependent. Check your CNI's host enforcement
+capabilities when you need to restrict node processes.
+
+
+10. Test the intended access
+----------------------------
+Check the baseline before applying policies. Test from the actual
+source workload or from a controlled lab Pod with the same relevant
+labels and namespace. Test both allowed and denied flows using fresh
+connections. The desired results for the three-tier example are:
+
+  Source           Destination        Port              Expected
+  Gateway          Frontend           TCP 80            Allow
+  Frontend         Backend            TCP 8080          Allow
+  Backend          Database           TCP 5432          Allow
+  Frontend         Database           TCP 5432          Deny
+  Unknown Pod      Backend            TCP 8080          Deny
+  Database         Arbitrary Internet TCP 443           Deny
+  App Pods         Cluster DNS        UDP/TCP 53        Allow
+
+Inspect actual Services, labels, and policies:
+
+  kubectl get networkpolicy -A
+  kubectl describe networkpolicy allow-frontend-to-backend -n production
+  kubectl get pods -n production -o wide --show-labels
+  kubectl get namespaces --show-labels
+  kubectl get svc -n production
+  kubectl get endpointslices -n production -l kubernetes.io/service-name=backend
+
+Run representative checks inside an appropriate test Pod with the
+necessary tools installed:
+
+  nslookup backend.production.svc.cluster.local
+  curl --connect-timeout 3 --max-time 5 http://backend:80/
+  nc -vz -w 3 database 5432
+
+The curl example assumes Service port 80, even though the Pod listener
+and ingress policy use 8080. Substitute your deployed Service ports
+and cluster domain. A separate direct-Pod test uses Pod IP and target
+port, with any differences in policy or Service processing in mind.
+
+
+11. Troubleshooting a blocked connection
+---------------------------------------
+  1. Identify the initiating Pod, intended destination, and protocol.
+  2. Test DNS separately, then confirm Service ports and ready endpoints.
+  3. Check source Pod and namespace labels. Find every policy selecting
+     the source for egress and compute the union of allowed egress rules.
+  4. Repeat on the destination for ingress. Compare the observed peer
+     and destination port with the rules for both directions.
+  5. Check that one from/to entry has the intended AND selectors, and
+     look for broad allow rules that make a denied test pass.
+  6. Check for NAT, load-balancer forwarding, and NodeLocal DNSCache
+     where addresses or identities may differ from the expected path.
+  7. Confirm the cluster enforces NetworkPolicy and inspect available
+     CNI logs or flow verdicts. Retest with a fresh connection.
+
+A timeout can indicate a silent policy drop, a firewall, routing failure,
+or an unavailable backend. A refusal often indicates a reachable
+destination with no listening socket, though a filtering component can
+also actively reject traffic. Treat both as clues and use endpoint,
+listener, and flow evidence to establish the cause.
+
+
+Official Kubernetes references
+------------------------------
+Network Policies
+https://kubernetes.io/docs/concepts/services-networking/network-policies/
+
+Declare Network Policy
+https://kubernetes.io/docs/tasks/administer-cluster/declare-network-policy/
