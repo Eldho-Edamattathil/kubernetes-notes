@@ -1,0 +1,207 @@
+Kubernetes Networking — Chapter 11
+kube-proxy, Netfilter, conntrack, and NAT
+=========================================
+
+1. One question to start with
+
+A frontend Pod runs "curl http://backend". DNS returns the backend
+Service's ClusterIP. Three Pods serve that Service. Which Pod receives the
+request, and why does the reply appear to come from the Service?
+
+Follow one TCP connection in a Linux cluster using kube-proxy in iptables
+mode. Assume ordinary Pod-to-Pod routing, a ClusterIP Service with ready
+endpoints, and a client in the same namespace as the Service.
+
+  Client on Node A         10.244.1.20:42000   temporary client port
+  Service                  10.96.20.50:80      port clients call
+  Chosen Pod on Node B     10.244.2.9:8080     application listening port
+
+2. Before the first packet arrives
+
+The Service defines port 80 and targetPort 8080. Its selector identifies
+the backend Pods. Kubernetes maintains EndpointSlices containing backend
+addresses, ports, and readiness information. kube-proxy watches Services
+and EndpointSlices and programs rules on each node.
+
+The Service data plane is the machinery that handles actual traffic for
+Services. In this example, the Linux kernel applies the installed rules.
+kube-proxy does not need to receive each HTTP request in its own process.
+DNS supplies the ClusterIP. Backend selection happens later.
+
+3. The complete round trip
+
+Step and location                   Source               Destination
+--------------------------------    ------------------   ------------------
+1. Frontend sends on Node A         10.244.1.20:42000    10.96.20.50:80
+2. Node A applies DNAT              10.244.1.20:42000    10.244.2.9:8080
+3. Backend receives on Node B       10.244.1.20:42000    10.244.2.9:8080
+4. Backend replies on Node B        10.244.2.9:8080      10.244.1.20:42000
+5. Reply arrives back at Node A     10.244.2.9:8080      10.244.1.20:42000
+6. Frontend receives on Node A      10.96.20.50:80       10.244.1.20:42000
+
+Read rows 1 and 2. The destination changes. This is destination NAT
+(DNAT). Node A selects a backend for the new connection, rewrites the
+destination, and routes toward the selected Pod IP. The Pod network
+delivers the packet across nodes. If it uses VXLAN, the node addresses in
+the outer tunnel header carry the inner packet between nodes.
+
+Does Node B choose the backend again? By row 3 the inner packet already
+has the backend Pod IP as its destination. Node B delivers it to that Pod.
+
+What brings the reply back to Node A? Look at row 4. The reply's
+destination is the frontend Pod IP. The cluster routes that address back
+to Node A because the frontend lives there.
+
+Where is the translation reversed? Compare rows 5 and 6. Node A holds
+the connection record for the original DNAT. While forwarding the reply
+to the frontend, Node A changes the source from the backend IP and port
+to the Service IP and port. The backend simply replies to its client.
+The frontend sees the same peer it connected to.
+
+4. How Linux remembers the connection
+
+Conntrack is Linux connection tracking. For this TCP flow it tracks the
+protocol, both IPs and both ports, and the corresponding reply direction.
+A simplified conntrack entry contains these two tuples:
+
+  Original   TCP   10.244.1.20:42000 -> 10.96.20.50:80
+  Reply      TCP   10.244.2.9:8080   -> 10.244.1.20:42000
+
+The first packet establishes the NAT mapping. Later packets in the same
+connection use it. An HTTP keep-alive connection or a long-lived gRPC
+connection can carry many requests to the same backend. A fresh connection
+can choose another backend. During a rollout, removing an endpoint from
+selection affects new connections. An existing connection can continue
+while its backend is available and can break when that backend exits.
+
+Conntrack also tracks UDP flows using addresses, ports, protocol, and
+timeouts. Tracking gives Linux enough state to translate replies. UDP
+itself still provides no guarantee of delivery or ordering.
+
+5. Where the rules run
+
+Netfilter provides hooks in the Linux packet path. iptables organizes rules
+into tables and chains at those hooks. The nat table establishes address
+translations. Filter rules can allow or drop packets.
+
+  Packet arriving and forwarded through the node:
+    PREROUTING -> route lookup -> FORWARD -> POSTROUTING
+
+  Packet arriving for a process on the node:
+    PREROUTING -> route lookup -> INPUT
+
+  Packet created by a process on the node:
+    local route lookup -> OUTPUT -> POSTROUTING
+    A destination change in OUTPUT can trigger another route lookup.
+
+For the frontend Pod's outgoing packet, think of PREROUTING on Node A as
+the opportunity to rewrite the destination before the forwarding decision.
+A process running directly on Node A can reach the same Service through
+OUTPUT. The node's host network and the Pod's network namespace are
+different starting points.
+
+In iptables mode you may see KUBE-SERVICES lead to a KUBE-SVC-... chain
+for a Service and a KUBE-SEP-... chain for the selected endpoint. The
+endpoint rule performs DNAT. These names are implementation details.
+Other data planes, including native nftables, IPVS, and eBPF-based
+implementations, can implement Service forwarding differently.
+
+6. When would Node B apply DNAT instead?
+
+Suppose a laptop enters the cluster through a NodePort on Node B. Node B
+receives a packet addressed to its own node IP and NodePort, matches the
+NodePort rule, and selects an endpoint. The backend could live on Node A.
+The node names have no special role. Identify where the original Service
+or NodePort destination is first handled in the particular path.
+
+7. Why the source sometimes changes as well
+
+SNAT means source NAT. Masquerading is a form of SNAT that uses an
+outgoing interface address. Here is a separate NodePort example where
+the laptop reaches Node A, the backend lives on Node B, and Node A
+masquerades the traffic. Assume the translated source port stays 50000.
+
+  Laptop sends         192.0.2.50:50000    -> 192.168.1.21:30080
+  Node A forwards      192.168.1.21:50000  -> 10.244.2.9:8080
+  Backend replies      10.244.2.9:8080     -> 192.168.1.21:50000
+  Laptop receives      192.168.1.21:30080  -> 192.0.2.50:50000
+
+On the forward path, DNAT selects the backend and SNAT gives it a return
+address on Node A. On the reply path, Node A undoes both changes. The
+backend sees the node IP as the client in this example.
+
+With externalTrafficPolicy set to Cluster, an external request can go to
+a backend on another node. With Local, external Service traffic is
+normally directed to a ready backend on the receiving node. This supports
+preserving the client's source IP at this hop. An upstream proxy may
+already have changed the source. A node without an eligible local endpoint
+cannot serve that request through the Local path.
+
+Another special case is hairpin traffic. A Pod calls a Service and gets
+selected as its own backend. Some implementations use masquerading so the
+reply traverses the translation path and the client sees the Service IP.
+
+8. Troubleshoot in packet order
+
+Run these examples in the Service's namespace, or add -n <namespace>.
+Replace frontend with the client Pod name. The first command requires
+nslookup inside the client container.
+
+  kubectl exec frontend -- nslookup backend
+  kubectl get svc backend -o yaml
+  kubectl get endpointslice -l kubernetes.io/service-name=backend -o yaml
+  kubectl get pods -o wide --show-labels
+
+First compare the DNS answer to the Service's clusterIP. Then compare
+port and targetPort, check the selector against the Pod labels, and look
+for ready endpoint addresses and the expected port in the EndpointSlice.
+If DNS succeeds but the slice has no addresses, check the selector and
+Pods before investigating node routing.
+
+From the client, compare the same application path through the Service
+and through a ready endpoint. These examples assume curl is installed:
+
+  kubectl exec frontend -- curl -v --connect-timeout 3 http://backend:80/
+  kubectl exec frontend -- curl -v --connect-timeout 3 http://10.244.2.9:8080/
+
+If only the direct call succeeds, inspect Service configuration and rules.
+If both fail, check whether the app listens on the Pod IP and target port,
+whether policy permits the connection, and whether the Pod route works.
+
+On the Linux node that handled the original connection, these read-only
+commands can help if the tools and privileges are available:
+
+  iptables -t nat -S KUBE-SERVICES
+  conntrack -L -p tcp --orig-dst 10.96.20.50
+  conntrack -S
+  sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max
+
+The iptables command applies to the iptables example. In conntrack output,
+[UNREPLIED] means that node has yet to observe a matching reply. It does
+not by itself tell you where the packet stopped. Compare the entry count
+with the limit and inspect drop or insertion-failure counters if new
+connections are failing.
+
+For packet captures, predict what you should see first. At the client Pod
+look for the Service IP and port 80. At the backend Pod look for its Pod IP
+and port 8080. On a VXLAN underlay interface you may see outer node-to-node
+UDP packets. Capture location changes which headers are visible.
+
+9. Check your understanding
+
+Who chooses an endpoint? In this example, the kernel applies rules
+installed by kube-proxy when the new connection starts.
+
+Which IP does Node A route toward after DNAT? The chosen backend Pod IP.
+
+Why does the reply reach Node A? Its destination is the frontend Pod IP,
+whose route leads to Node A.
+
+Where does the backend source turn back into the Service source? On Node A,
+as it forwards the reply to the frontend, using the original NAT mapping.
+
+Further reading
+Kubernetes — Virtual IPs and Service Proxies
+https://kubernetes.io/docs/reference/networking/virtual-ips/
+Kubernetes — Debug Services
+https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/
