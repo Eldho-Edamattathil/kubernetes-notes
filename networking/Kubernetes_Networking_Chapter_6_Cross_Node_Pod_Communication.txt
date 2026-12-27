@@ -1,0 +1,824 @@
+KUBERNETES NETWORKING — CHAPTER 6
+POD-TO-POD COMMUNICATION ACROSS DIFFERENT NODES
+DIRECT ROUTING, OVERLAYS, VXLAN, AND UNDERLAY NETWORKING
+==========================================================================
+
+Purpose
+-------
+This chapter explains how Pods on different Kubernetes nodes communicate.
+It covers direct routing, overlay networking, VXLAN encapsulation, inner
+and outer packets, UDP reliability concerns, MTU, return paths, policy,
+and troubleshooting.
+
+
+1. Example cluster
+------------------
+Assume the cluster has two nodes:
+
+  Node 1
+    Node IP:  192.168.1.21
+    Pod CIDR: 10.244.1.0/24
+    Pod A:    10.244.1.8
+
+  Node 2
+    Node IP:  192.168.1.22
+    Pod CIDR: 10.244.2.0/24
+    Pod B:    10.244.2.9
+
+Topology:
+
+  Pod A                    Pod B
+  10.244.1.8               10.244.2.9
+       |                        |
+     Node 1                  Node 2
+  192.168.1.21            192.168.1.22
+       |                        |
+       +---- underlay network --+
+
+Pod A wants to communicate with Pod B.
+
+
+2. Kubernetes networking expectation
+-------------------------------------
+In the normal Kubernetes network model, Pods should be able to communicate
+with other Pods using Pod IP addresses without application-visible NAT.
+
+Pod A should create:
+
+  Source IP:      10.244.1.8
+  Destination IP: 10.244.2.9
+
+Pod B should normally see the actual source Pod IP, 10.244.1.8. The
+applications should not need to know which nodes host the Pods.
+
+The CNI plugin builds the networking required to achieve this behavior.
+
+
+3. Pod A's first routing decision
+---------------------------------
+Pod A might have this routing table:
+
+  10.244.1.0/24 dev eth0
+  default via 10.244.1.1 dev eth0
+
+Pod B, 10.244.2.9, is not in Pod A's local subnet, 10.244.1.0/24.
+Therefore, Pod A selects:
+
+  default via 10.244.1.1 dev eth0
+
+The result is:
+
+  Final destination IP: 10.244.2.9
+  Pod's next-hop IP:    10.244.1.1
+  Outgoing interface:   eth0
+
+In a conventional Ethernet/veth design, Pod A resolves or otherwise knows
+the Layer-2 identity of its gateway and sends the packet toward Node 1.
+Some CNIs use proxy ARP, point-to-point routes, permanent neighbors, or
+eBPF rather than a traditional bridge and gateway arrangement.
+
+
+4. Node 1 receives the Pod packet
+---------------------------------
+Node 1 receives:
+
+  Source IP:      10.244.1.8
+  Destination IP: 10.244.2.9
+
+The destination is not local to Node 1. With IP forwarding and policy
+allowing the traffic, Node 1 must determine how to reach Pod B.
+
+The two broad cross-node approaches are:
+
+  1. Direct/routed Pod networking
+  2. Overlay/tunneled Pod networking
+
+
+PART A — DIRECT/ROUTED POD NETWORKING
+=====================================
+
+5. Direct routing between Pod CIDRs
+-----------------------------------
+In a routed design, Node 1 has a route to Node 2's Pod CIDR:
+
+  10.244.2.0/24 via 192.168.1.22 dev eth0
+
+Node 2 has the reverse route:
+
+  10.244.1.0/24 via 192.168.1.21 dev eth0
+
+Simplified tables:
+
+  Node 1:
+    10.244.1.0/24 dev <local-Pod-dataplane>
+    10.244.2.0/24 via 192.168.1.22 dev eth0
+
+  Node 2:
+    10.244.2.0/24 dev <local-Pod-dataplane>
+    10.244.1.0/24 via 192.168.1.21 dev eth0
+
+
+6. Node 1's route and next hop
+------------------------------
+Node 1 looks up destination 10.244.2.9. It matches:
+
+  10.244.2.0/24 via 192.168.1.22 dev eth0
+
+Therefore:
+
+  Final destination:   10.244.2.9
+  Node's next-hop IP:  192.168.1.22
+  Outgoing interface:  eth0
+
+Node 1 does not ARP for Pod B. It ARPs for the selected on-link next hop:
+
+  Who has 192.168.1.22?
+
+Node 2 responds with its node-interface MAC address.
+
+
+7. Frame sent from Node 1 to Node 2
+-----------------------------------
+Node 1 constructs an underlay Ethernet frame:
+
+  Source MAC:      Node 1 eth0 MAC
+  Destination MAC: Node 2 eth0 MAC
+
+Inside it, the Pod IP packet remains:
+
+  Source IP:      10.244.1.8
+  Destination IP: 10.244.2.9
+
+Memory rule:
+
+  Underlay MAC addresses: node-to-node on this Ethernet link
+  IP addresses:           Pod-to-Pod end-to-end
+
+
+8. Node 2 delivers the packet to Pod B
+--------------------------------------
+Node 2 receives the frame, removes its underlay Layer-2 header, and sees:
+
+  Destination IP: 10.244.2.9
+
+Its local route identifies 10.244.2.0/24 as a locally hosted Pod network.
+The node delivers the packet through its local CNI dataplane, which might
+use:
+
+  * a Linux bridge and veth
+  * a point-to-point veth route
+  * eBPF forwarding
+  * another CNI-specific mechanism
+
+Pod B receives the original packet with source IP 10.244.1.8. No SNAT is
+normally required for Pod-to-Pod communication.
+
+
+9. Direct-routing return path
+-----------------------------
+Pod B replies:
+
+  Source IP:      10.244.2.9
+  Destination IP: 10.244.1.8
+
+The return path is:
+
+  Pod B
+    -> Node 2
+    -> route 10.244.1.0/24 via 192.168.1.21
+    -> Node 1
+    -> local route for 10.244.1.0/24
+    -> Pod A
+
+Both directions require valid routes and permission to forward the
+traffic.
+
+
+10. How nodes learn Pod routes
+------------------------------
+Static routes:
+
+  Routes are configured manually. This is useful for labs and small,
+  stable environments but difficult to maintain at scale.
+
+BGP:
+
+  Nodes or CNI routing components advertise Pod CIDRs dynamically:
+
+    Node 1: I can reach 10.244.1.0/24.
+    Node 2: I can reach 10.244.2.0/24.
+
+  Peers learn and withdraw routes as the topology changes. Calico is one
+  example of a CNI that can use BGP, depending on configuration.
+
+Cloud routes:
+
+  A cloud-integrated CNI or controller can program VPC/VNet route tables:
+
+    10.244.1.0/24 -> Node 1
+    10.244.2.0/24 -> Node 2
+
+Native cloud Pod addresses:
+
+  Some cloud CNIs allocate Pod IPs from the VPC/VNet itself. Pods then
+  participate more directly in the cloud network.
+
+
+11. Direct-routing requirements and limitations
+------------------------------------------------
+The underlay must accept Pod-sourced packets and provide a return path.
+For example, it may receive:
+
+  Ethernet source: Node 1 MAC
+  IP source:       10.244.1.8
+
+The underlay or its routers must know how to return traffic for
+10.244.1.0/24 through Node 1. Anti-spoofing controls, cloud restrictions,
+firewalls, or missing routes can prevent this design from working.
+
+If the underlay cannot or should not carry Pod routes, an overlay is often
+used instead.
+
+
+PART B — OVERLAY/TUNNELED POD NETWORKING
+========================================
+
+12. Underlay versus overlay
+---------------------------
+The underlay is the real network connecting Kubernetes nodes. It knows
+how to reach node addresses such as:
+
+  192.168.1.21
+  192.168.1.22
+
+The overlay is a virtual network created on top of the underlay. It carries
+Pod traffic between nodes even when the underlay has no routes for:
+
+  10.244.1.0/24
+  10.244.2.0/24
+
+Common encapsulation technologies include:
+
+  * VXLAN
+  * Geneve
+  * IP-in-IP
+
+
+13. Inner and outer packets
+---------------------------
+The original packet created by Pod A is the inner packet:
+
+  Inner source IP:      10.244.1.8
+  Inner destination IP: 10.244.2.9
+
+Node 1 determines that the destination Pod is on Node 2 and encapsulates
+the original traffic. A simplified outer packet is:
+
+  Outer source IP:      192.168.1.21
+  Outer destination IP: 192.168.1.22
+  Payload:              encapsulated Pod traffic
+
+Memory rule:
+
+  Outer addresses: Node 1 -> Node 2
+  Inner addresses: Pod A  -> Pod B
+
+
+14. Why encapsulation helps
+---------------------------
+The underlay only needs to route:
+
+  192.168.1.21 -> 192.168.1.22
+
+It does not need to know where the Pod CIDRs are located. This makes an
+overlay convenient when the physical or cloud network cannot be modified
+to carry routes for every Pod subnet.
+
+
+15. VXLAN fundamentals
+----------------------
+VXLAN extends a Layer-2 overlay across a Layer-3 underlay. It commonly
+encapsulates an original Ethernet frame inside UDP.
+
+A simplified VXLAN packet looks like:
+
+  Outer Ethernet header
+  Outer IP header
+  Outer UDP header
+  VXLAN header
+  Original inner Ethernet frame
+    Inner IP packet
+      Inner TCP, UDP, ICMP, or other payload
+
+VXLAN commonly uses UDP destination port 4789, although implementations
+and configurations can differ.
+
+The components that add and remove VXLAN encapsulation are called VXLAN
+Tunnel Endpoints, or VTEPs. In Kubernetes, the VTEP function is commonly
+implemented on each participating node.
+
+
+16. VXLAN packet flow step by step
+----------------------------------
+1. Pod A creates:
+
+     Inner source:      10.244.1.8
+     Inner destination: 10.244.2.9
+
+2. Pod A sends the packet toward its local gateway/CNI dataplane.
+
+3. Node 1 learns from routes or CNI state that 10.244.2.0/24 belongs to
+   Node 2 at 192.168.1.22.
+
+4. Node 1's VTEP adds outer headers:
+
+     Outer source IP:      192.168.1.21
+     Outer destination IP: 192.168.1.22
+     Outer protocol:       UDP
+     VXLAN payload:        original inner frame/packet
+
+5. The underlay routes the outer packet between the node IPs.
+
+6. Node 2's VTEP removes the outer Ethernet, IP, UDP, and VXLAN headers.
+
+7. Node 2 recovers the original Pod traffic:
+
+     10.244.1.8 -> 10.244.2.9
+
+8. Node 2 delivers the packet through its local CNI dataplane to Pod B.
+
+
+17. VXLAN return path
+---------------------
+Pod B replies:
+
+  Inner source:      10.244.2.9
+  Inner destination: 10.244.1.8
+
+Node 2 identifies Node 1 as the remote tunnel endpoint and encapsulates:
+
+  Outer source:      192.168.1.22
+  Outer destination: 192.168.1.21
+
+Node 1 decapsulates the packet and delivers the recovered inner packet to
+Pod A.
+
+
+18. Encapsulation is not NAT
+----------------------------
+Encapsulation adds an outer set of headers around the original packet.
+The inner Pod addresses remain unchanged:
+
+  Inner: 10.244.1.8 -> 10.244.2.9
+
+NAT rewrites an address in a flow. For example, SNAT might change:
+
+  10.244.1.8 -> 192.168.1.21
+
+VXLAN does not inherently perform this translation. A cluster can use
+VXLAN for Pod-to-Pod traffic while separately using SNAT for traffic sent
+to the Internet.
+
+
+19. Does VXLAN really transport traffic using UDP?
+---------------------------------------------------
+Yes. VXLAN normally carries the original Ethernet frame in a UDP datagram.
+For example, an inner TCP segment may be carried as:
+
+  Outer UDP/VXLAN packet
+    -> inner Ethernet frame
+       -> inner IP packet
+          -> inner TCP segment
+
+The outer UDP header is a tunnel transport/container. It does not replace
+the inner application's TCP or UDP protocol.
+
+
+20. UDP does not guarantee reliability
+--------------------------------------
+UDP itself does not provide:
+
+  * acknowledgements
+  * retransmission
+  * guaranteed delivery
+  * guaranteed ordering
+  * duplicate suppression
+  * TCP-style congestion control
+
+However, ordinary IP delivery is also best-effort. VXLAN is not intended
+to provide application reliability. It carries the original traffic over
+the underlay, while the inner protocol provides whatever behavior the
+application needs.
+
+
+21. What happens when a VXLAN packet is lost?
+----------------------------------------------
+If the inner traffic is TCP:
+
+  * losing the outer packet also loses the enclosed TCP segment
+  * the destination TCP stack does not acknowledge the missing data
+  * the source TCP stack detects loss and retransmits
+  * the retransmitted TCP segment is placed inside a new VXLAN packet
+
+Reliability comes from inner TCP, not from VXLAN or outer UDP.
+
+Example:
+
+  Sent:     TCP segments 1, 2, 3
+  Received: TCP segments 1,    3
+  Result:   TCP detects missing data and retransmits segment 2
+
+If the inner traffic is UDP:
+
+  * VXLAN does not retransmit it
+  * inner UDP does not retransmit it
+  * the application must tolerate loss or implement recovery itself
+
+Protocols such as QUIC use UDP as a base but implement acknowledgements,
+retransmission, ordering where required, and congestion control above it.
+
+
+22. What happens when packets arrive out of order?
+---------------------------------------------------
+IP networks can occasionally reorder packets because of ECMP, congestion,
+route changes, failures, or different queueing delays. This can happen to
+normal IP traffic as well as VXLAN traffic.
+
+If inner TCP segments arrive as:
+
+  1, 3, 2, 4
+
+TCP reconstructs the byte stream and presents the application with:
+
+  1, 2, 3, 4
+
+VXLAN itself normally decapsulates packets as they arrive. It does not
+provide a separate ordering layer.
+
+
+23. Why VXLAN uses UDP
+----------------------
+Network compatibility:
+
+  IP networks, routers, switches, and firewalls already understand UDP.
+
+ECMP load balancing:
+
+  Network devices can hash fields such as outer source/destination IP and
+  UDP ports to distribute different flows across equal-cost paths. VXLAN
+  can vary the outer UDP source port based on the inner flow, allowing
+  better load distribution while normally keeping one flow on a stable
+  path.
+
+Low overhead and statelessness:
+
+  UDP has a small header and requires no connection handshake or tunnel-
+  level reliable byte stream.
+
+Avoiding TCP-over-TCP problems:
+
+  Tunneling an inner TCP flow inside an outer TCP stream can cause the two
+  reliability and congestion-control layers to interfere. Outer loss and
+  head-of-line blocking can delay all enclosed flows while inner TCP also
+  attempts recovery. A UDP-based tunnel avoids adding a second TCP stream.
+
+
+24. Is VXLAN only for video streaming and games?
+------------------------------------------------
+No. Applications such as real-time video and games often use UDP because
+they value timely delivery and can tolerate or handle some loss.
+
+VXLAN uses UDP for a different purpose: network encapsulation. It is
+widely used in:
+
+  * Kubernetes networking
+  * data centers
+  * cloud virtual networks
+  * software-defined networking
+  * virtual machine networks
+  * multi-tenant network segmentation
+
+The fact that these technologies all use UDP does not mean they have the
+same requirements or behavior.
+
+
+25. Is VXLAN safe?
+------------------
+Reliable enough for production networking:
+
+  Yes, when the underlay is healthy and correctly configured. Inner TCP
+  can recover from occasional packet loss. High underlay loss still harms
+  performance and must be fixed rather than treated as normal.
+
+Encrypted by default:
+
+  No. VXLAN provides encapsulation and segmentation, not confidentiality.
+  Someone with underlay visibility may be able to inspect inner traffic.
+  Encryption requires a separate mechanism such as WireGuard, IPsec, an
+  encrypted CNI mode, or a trusted/encrypted underlay.
+
+Memory rule:
+
+  VXLAN uses UDP to carry packets, not to guarantee or encrypt them.
+
+
+26. Layer responsibilities in VXLAN
+-----------------------------------
+  Application
+       |
+  Inner TCP or UDP        application transport behavior
+       |
+  Inner IP                Pod-to-Pod addressing
+       |
+  Inner Ethernet          overlay Layer-2 frame
+       |
+  VXLAN                    overlay encapsulation/segment identifier
+       |
+  Outer UDP               tunnel carriage and ECMP-friendly flow fields
+       |
+  Outer IP                node-to-node underlay routing
+       |
+  Outer Ethernet          delivery on each underlay Ethernet link
+
+Inner TCP can still provide reliable, ordered delivery even though the
+VXLAN tunnel uses outer UDP.
+
+
+27. MTU and VXLAN overhead
+--------------------------
+Every link has a Maximum Transmission Unit. A common Ethernet MTU is:
+
+  1500 bytes
+
+VXLAN adds outer Ethernet, IP, UDP, and VXLAN headers. With outer IPv4,
+the overhead is commonly about 50 bytes, though exact overhead varies.
+
+A typical relationship may be:
+
+  Underlay MTU: 1500
+  VXLAN overhead: approximately 50
+  Pod MTU: approximately 1450
+
+Additional encryption or other encapsulation can reduce the usable inner
+MTU further.
+
+An incorrect MTU may cause:
+
+  * fragmentation
+  * dropped large packets
+  * small pings working while large transfers fail
+  * intermittent or protocol-specific failures
+  * Path MTU Discovery problems when ICMP messages are blocked
+
+
+28. Direct routing versus overlay
+---------------------------------
+Direct routing:
+
+  * underlay usually knows Pod CIDRs
+  * no tunnel headers for cross-node Pod traffic
+  * generally lower encapsulation overhead
+  * requires cooperation from the physical/cloud network
+  * may use static routes, BGP, or cloud route tables
+
+Overlay:
+
+  * underlay normally needs to know only node IPs
+  * original Pod traffic is encapsulated between nodes
+  * adds header and MTU overhead
+  * is often easier when underlay routes cannot be changed
+  * may use VXLAN, Geneve, or IP-in-IP
+
+Neither approach is universally best. The appropriate design depends on
+the infrastructure, scalability, security, performance, and operational
+requirements.
+
+
+29. How a node knows where a remote Pod lives
+---------------------------------------------
+The source node needs a mapping such as:
+
+  Pod CIDR -> destination node
+
+For example:
+
+  10.244.2.0/24 -> Node 2 / 192.168.1.22
+
+Some systems use more specific endpoint mappings:
+
+  10.244.2.9 -> Node 2
+
+This information can be represented by:
+
+  * Linux routes installed by the CNI
+  * BGP routes
+  * cloud routes
+  * a CNI datastore
+  * tunnel endpoint tables
+  * bridge FDB entries
+  * eBPF maps
+
+Kubernetes schedules a Pod onto a node. The CNI converts that placement
+into usable networking state.
+
+
+30. Local versus remote Pod delivery
+------------------------------------
+For a local destination Pod:
+
+  source Pod/node
+    -> local bridge, veth, route, or eBPF path
+    -> destination Pod
+
+For a remote destination Pod:
+
+  source Pod
+    -> source node
+    -> direct route or tunnel
+    -> destination node
+    -> local Pod dataplane
+    -> destination Pod
+
+The application sends to a Pod IP in both cases. The dataplane selects the
+actual path based on current Pod placement.
+
+
+31. Pods can move and IPs can change
+------------------------------------
+If Pod B is deleted and recreated, it may receive a different IP or be
+scheduled onto another node:
+
+  Before: 10.244.2.9 on Node 2
+  After:  10.244.3.14 on Node 3
+
+The CNI updates routes, endpoint state, tunnel information, or eBPF maps.
+Clients should generally not permanently depend on one Pod IP. Kubernetes
+Services provide stable discovery and a virtual frontend for changing Pod
+backends.
+
+
+32. NetworkPolicy and cross-node traffic
+----------------------------------------
+Correct routing does not grant permission. Traffic may still be denied by:
+
+  * Kubernetes NetworkPolicy
+  * CNI policy
+  * Linux firewall rules
+  * cloud security groups
+  * router or underlay access-control lists
+
+The CNI must enforce relevant policy even when packets arrive from another
+node through a direct route or tunnel.
+
+Memory rule:
+
+  Routing determines the path.
+  Policy determines permission.
+
+
+33. Troubleshooting commands
+-----------------------------
+Identify Pod addresses and placement:
+
+  kubectl get pods -A -o wide
+  kubectl get nodes -o wide
+
+Inside a Pod or namespace:
+
+  ip addr
+  ip route
+  ip route get <destination-Pod-IP>
+  ip neigh
+  ping <destination-Pod-IP>
+
+On the source and destination nodes:
+
+  ip addr
+  ip route
+  ip route get <destination-Pod-IP>
+  ip neigh
+  ip -d link show
+  bridge link show
+  bridge fdb show
+  sysctl net.ipv4.ip_forward
+
+Packet captures, if tcpdump is installed:
+
+  tcpdump -n -e -i <Pod-facing-interface>
+  tcpdump -n -e -i <tunnel-interface>
+  tcpdump -n -e -i <physical-interface>
+
+For VXLAN, a physical-interface capture may show node-to-node UDP packets,
+while a Pod-facing or appropriate tunnel capture may show the inner Pod
+addresses.
+
+
+34. Cross-node troubleshooting checklist
+-----------------------------------------
+  1. What are the source and destination Pod IPs?
+  2. Which nodes host those Pods?
+  3. What are the nodes' Pod CIDRs and node IPs?
+  4. What route does the source Pod select?
+  5. Does the packet reach the source node?
+  6. What route or tunnel does the source node select?
+  7. Can the two nodes reach each other's underlay IPs?
+  8. For direct routing, does the underlay accept and return Pod traffic?
+  9. For an overlay, are tunnel interfaces and endpoint mappings correct?
+ 10. Is the overlay UDP port allowed between nodes?
+ 11. Does the packet arrive at the destination node?
+ 12. Does the destination node have a local route to the Pod?
+ 13. Do firewall and NetworkPolicy rules allow the traffic?
+ 14. Is the return route complete?
+ 15. Is the MTU appropriate for the encapsulation overhead?
+ 16. Is unexpected SNAT changing the source address?
+
+
+35. Complete direct-routing flow
+--------------------------------
+  Pod A: 10.244.1.8
+        |
+        | Inner/final destination: 10.244.2.9
+        | Pod route selects local gateway
+        v
+  Node 1: 192.168.1.21
+        |
+        | Route:
+        | 10.244.2.0/24 via 192.168.1.22
+        | Ethernet destination: Node 2 MAC
+        v
+  Node 2: 192.168.1.22
+        |
+        | Local route to 10.244.2.0/24
+        v
+  Pod B: 10.244.2.9
+
+The IP packet remains:
+
+  10.244.1.8 -> 10.244.2.9
+
+
+36. Complete VXLAN flow
+-----------------------
+  Pod A: 10.244.1.8
+        |
+        | Inner packet:
+        | 10.244.1.8 -> 10.244.2.9
+        v
+  Node 1: 192.168.1.21
+        |
+        | Add VXLAN/UDP and outer IP headers
+        | Outer: 192.168.1.21 -> 192.168.1.22
+        v
+  Underlay network
+        |
+        | Routes outer node-to-node packet
+        v
+  Node 2: 192.168.1.22
+        |
+        | Remove outer headers
+        | Recover: 10.244.1.8 -> 10.244.2.9
+        v
+  Pod B: 10.244.2.9
+
+
+37. Core memory model
+---------------------
+Cross-node Pod communication:
+
+  Source Pod route
+       -> source node
+       -> identify destination node
+       -> direct route OR overlay encapsulation
+       -> underlay network
+       -> destination node
+       -> local CNI dataplane
+       -> destination Pod
+
+Direct routing:
+
+  The underlay routes Pod-addressed packets and must know the Pod paths.
+
+Overlay networking:
+
+  The underlay routes node-addressed packets containing Pod traffic.
+
+VXLAN and reliability:
+
+  * VXLAN commonly carries frames in UDP datagrams.
+  * Outer UDP does not guarantee delivery or order.
+  * Inner TCP still supplies retransmission and ordered application data.
+  * Inner UDP applications must handle any reliability they require.
+  * VXLAN's UDP use is for efficient, stateless encapsulation and ECMP,
+    not because VXLAN is meant only for games or video.
+  * VXLAN is not encrypted by default.
+  * Tunnel overhead must be considered when setting the Pod MTU.
+
+Ordinary Pod-to-Pod communication normally preserves:
+
+  Source Pod IP
+  Destination Pod IP
+
+The next chapter builds on the fact that Pods are temporary and their IPs
+can change: Kubernetes Services provide a stable way to discover and reach
+changing groups of Pods.
+
